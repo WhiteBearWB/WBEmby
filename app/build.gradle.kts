@@ -23,8 +23,8 @@ android {
         }
         minSdk = 26
         targetSdk = 37
-        versionCode = 104
-        versionName = "1.0.6"
+        versionCode = 106
+        versionName = "1.0.7"
         resourceConfigurations += listOf("zh", "en")
     }
 
