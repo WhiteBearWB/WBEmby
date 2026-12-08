@@ -1,0 +1,50 @@
+# ---------- IDE ----------
+*.iml
+.idea/
+
+# ---------- Gradle / Kotlin build caches ----------
+.gradle/
+.kotlin/
+build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# ---------- local, machine-specific config ----------
+local.properties
+
+# ---------- signing material: NEVER commit ----------
+keystore.properties
+keystore/
+*.jks
+*.keystore
+
+# ---------- build output & distribution artifacts ----------
+dist/
+app/release/
+*.apk
+*.aab
+
+# ---------- local screenshots / captured evidence ----------
+shots/
+ref/
+shots-*/
+
+# ---------- release staging kept outside the repo ----------
+WBEmbyRelease/
+
+# ---------- mock Emby server runtime state (pid, logs, session dumps) ----------
+tools/mock-emby/state/
+tools/state/
+*.pid
+
+# ---------- transient build / test logs & captured logcat ----------
+logcat*.txt
+build-*.log
+wbtmp-*
+*.log
+
+# ---------- OS junk ----------
+.DS_Store
+Thumbs.db
+desktop.ini
