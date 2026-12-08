@@ -43,6 +43,7 @@ import com.whitebear.emby.core.model.millisToTicks
 import com.whitebear.emby.core.model.ticksToMillis
 import com.whitebear.emby.core.net.PlaybackAuth
 import com.whitebear.emby.core.net.PlaybackHttp
+import com.whitebear.emby.core.net.PlaybackLoadErrorPolicy
 import com.whitebear.emby.core.net.WbLog
 import com.whitebear.emby.core.play.PlaybackResolver
 import com.whitebear.emby.core.play.ProgressReporter
@@ -271,6 +272,9 @@ class PlayerViewModel(
         )
         val sources = DefaultMediaSourceFactory(httpDataSourceFactory, dvExtractors)
         sources.setSubtitleParserFactory(parserFactory)
+        // 装载错误策略：只把 IO 族（2000/2001/2002）的重试从默认 3 次/0-2s 放宽到 5 次/1-16s，
+        // 4xx 与解析错误照旧走 media3 默认（见 PlaybackLoadErrorPolicy 的注释）。
+        sources.setLoadErrorHandlingPolicy(loadErrorPolicy)
         return ExoPlayer.Builder(appContext)
             .setRenderersFactory(exoRenderersFactory(ass))
             .setMediaSourceFactory(sources)
@@ -396,6 +400,19 @@ class PlayerViewModel(
      * 第二次 403 就停手并给出可读错误。换场（[load]）才复位，换引擎/换片源不重新给机会。
      */
     private val recovery403 = Playback403Recovery()
+
+    /**
+     * 断流后的一次性重连（判定在 [PlaybackIoRecovery] 里，它有单测）：**播了 > 60s 之后**的 IO 错误才
+     * 触发，每场最多一次。它不换引擎，只是把 403 自愈那条"清快照 → 重取 PlaybackInfo → 按当前位置
+     * prepare"的路径再走一遍 —— 中转/反代掐掉长连接之后，需要的正是重新握一条连接。
+     */
+    private val recoveryIo = PlaybackIoRecovery()
+
+    /**
+     * 媒体装载的重试策略（IO 族 5 次指数退避 1/2/4/8/16s，见 [PlaybackLoadErrorPolicy]）。它同时是
+     * "播放IO错误"取证行里**已读字节/请求Range** 的唯一来源 —— 播放器状态里没有这两个量。
+     */
+    private val loadErrorPolicy = PlaybackLoadErrorPolicy()
 
     /** 这一场换过引擎的原因（诊断面板「引擎来源：… 切换原因=…」的唯一来源）；null = 没换过。 */
     private var engineSwitchReason: String? = null
@@ -1066,8 +1083,11 @@ class PlayerViewModel(
                 resolvedPlayback
             }
             PlayerTrace.mark("resolve 完成")
-            // 这一场是新的：403 自愈的机会复位，引擎切换的原因/提示也归零，取证行的两个坐标登记给 HTTP 栈。
+            // 这一场是新的：403 自愈与断流重连的机会都复位，装载取证清空，引擎切换的原因/提示也归零，
+            // 取证行的两个坐标登记给 HTTP 栈。
             recovery403.reset()
+            recoveryIo.reset()
+            loadErrorPolicy.reset()
             engineSwitchReason = null
             engineSwitchNotices.clear()
             PlaybackHttp.beginPlayback(
@@ -2809,6 +2829,33 @@ class PlayerViewModel(
 
             Playback403Recovery.Action.NONE -> Unit
         }
+        // 断流这条路：IO 族错误（2000/2001/2002）先取证一行，再决定要不要"按当前位置重连一次"。
+        // 它排在 403 之后（403 有自己的自愈，且不是 IO 码）、引擎兜底之前（换引擎救不了被掐掉的连接，
+        // 用户也定了引擎粘性）。< 60s 的 IO 错误在这里是 NONE：那属于起播问题，交给下面既有的兜底。
+        val playedMs = playedSinceFirstFrameMs()
+        if (PlaybackIoRecovery.isIoErrorCode(error.errorCode)) logIoFailure(error)
+        when (recoveryIo.onFailure(error.errorCode, playedMs)) {
+            PlaybackIoRecovery.Action.RECONNECT -> {
+                WbLog.warn(TAG, PlaybackIoRecovery.reconnectLog(playedMs, ui.positionMs, engineLabel()))
+                ui = ui.copy(buffering = false)
+                scope.launch { rebuildAfterIoBreak() }
+                return
+            }
+
+            PlaybackIoRecovery.Action.GIVE_UP -> {
+                WbLog.warn(TAG, PlaybackIoRecovery.giveUpLog())
+                logLoadingCleared(LoadingLayerTrace.WHY_FAILURE)
+                ui = ui.copy(
+                    buffering = false,
+                    loading = false,
+                    playing = false,
+                    error = PlaybackIoRecovery.GIVE_UP_TEXT,
+                )
+                return
+            }
+
+            PlaybackIoRecovery.Action.NONE -> Unit
+        }
         // 先问 mpv（反方向回退）：拿不到流（3xx/4xx）和解不出来（DECODING_*，含音频 codec 不可解）
         // 这两类错误在 libmpv 上还有救。换不换得成由 [retryOnMpv] 的闸门决定，没换成就照旧往下走
         // 直连/转码那条既有回退，所以这里只是一次机会，不是一条新路。
@@ -2939,6 +2986,53 @@ class PlayerViewModel(
         return switched
     }
 
+    /**
+     * "播放IO错误"那一行（需求逐字给的结构，tag=Player）。只在 IO 族错误（2000/2001/2002）时打。
+     *
+     * 为什么要有它：ERROR_CODE_IO_UNSPECIFIED 本身不说明任何事 —— read timeout、连接被 reset、流被
+     * 截断、TLS 握手中断全都报成同一个码。要把它和"服务器拒绝""格式不对"分开，必须同时看到**最内层
+     * 异常类名 + message**（socket/SSL 层真正的那句话）和**这次请求读了几个字节**（读到几 MB 才断 =
+     * 链路中途被掐；一个字节都没有 = 根本没连上/Range 被拒）。已读字节与 Range 来自装载错误策略
+     * （[loadErrorPolicy]），读不到就写"未知"，绝不填 0。
+     */
+    private fun logIoFailure(error: PlaybackException) {
+        val evidence = loadErrorPolicy.lastEvidence
+        WbLog.warn(
+            TAG,
+            PlaybackIoRecovery.ioErrorLog(
+                cause = PlaybackIoRecovery.rootCauseName(error),
+                message = PlaybackIoRecovery.rootCauseMessage(error),
+                positionMs = ui.positionMs,
+                bufferedAheadMs = bufferedAheadMsOrNull(),
+                bytesRead = evidence?.bytesRead,
+                range = evidence?.range,
+                engine = engineLabel(),
+            ),
+        )
+    }
+
+    /** 诊断行里的引擎短写：与 [EngineStickiness.engineLabel] 同一套口径（exo / mpv）。 */
+    private fun engineLabel(): String = EngineStickiness.engineLabel(mpvMode)
+
+    /**
+     * 这一场**真正播了多久**（毫秒）：首帧之后的墙钟时间，不是播放位置。
+     *
+     * 用墙钟而不是位置，是因为接着上次进度看时位置可能一上来就是 1800s，而实际只播了 3 秒 ——
+     * 断流门槛（[PlaybackIoRecovery.MIN_PLAYED_MS]）问的是"是不是播了一会儿才断"。0 = 还没出过首帧。
+     */
+    private fun playedSinceFirstFrameMs(): Long {
+        if (engineReadyAt <= 0L) return 0L
+        return (SystemClock.elapsedRealtime() - engineReadyAt).coerceAtLeast(0L)
+    }
+
+    /** 前方缓冲（buffered - position）；null = 这一拍读不到（mpv 没有 bufferedPosition）。 */
+    private fun bufferedAheadMsOrNull(): Long? {
+        if (mpvMode) return null
+        val buffered = runCatching { playerInstance?.bufferedPosition ?: C.TIME_UNSET }.getOrDefault(C.TIME_UNSET)
+        if (buffered == C.TIME_UNSET || buffered <= 0L) return null
+        return (buffered - ui.positionMs).coerceAtLeast(0L)
+    }
+
     /** Media3 把 HTTP 状态码藏在 cause 链里的 [HttpDataSource.HttpDataSourceException] 上。 */
     private fun httpResponseCodeOf(error: PlaybackException): Int? {
         var cause: Throwable? = error
@@ -2972,8 +3066,36 @@ class PlayerViewModel(
      * 为什么这样就够了：播放地址是 load 时按当时的 token 拼好并缓存的，静默重登换 token 之后它就是
      * 过期凭据 —— 重取一次 + 重拼一次，地址里的 api_key 与请求头的 token 就都回到当前 token（两者
      * 的互斥由 [PlaybackHttp] 的拦截器保证）。这不是权限问题的解法，权限问题会在第二次 403 时停下。
+     *
+     * 落地实现在 [rebuildPlaybackSource]（断流重连走的是同一条，只是日志与文案不同）：403 的语义
+     * 一个字都没变，只有"这个理由对应的日志/文案"被提成参数。
      */
-    private suspend fun healAfter403() {
+    private suspend fun healAfter403() = rebuildPlaybackSource(
+        healedLine = Playback403Recovery::healedLog,
+        failLogHead = "播放403：自愈未能完成（",
+        failText = Playback403Recovery.GIVE_UP_TEXT,
+    )
+
+    /** 断流之后的重连：同一套重建路径，日志与用户文案换成 IO 那一套。 */
+    private suspend fun rebuildAfterIoBreak() = rebuildPlaybackSource(
+        healedLine = PlaybackIoRecovery::reconnectedLog,
+        failLogHead = PlaybackIoRecovery.FAIL_LOG_HEAD,
+        failText = PlaybackIoRecovery.GIVE_UP_TEXT,
+    )
+
+    /**
+     * 「清掉这一场的快照 → 用当前 token 重取 PlaybackInfo → 重建播放源 → 按当前位置 prepare」的
+     * **唯一实现**：403 自愈与断流重连只是理由不同，需要做的事一模一样，所以不许有第二套。
+     *
+     * @param healedLine 重连成功那一行（mediaSourceId + 位置）
+     * @param failLogHead 重连没做成时的日志前缀（后面接异常 message 与右括号）
+     * @param failText 重连没做成时给用户的那句话
+     */
+    private suspend fun rebuildPlaybackSource(
+        healedLine: (String?, Long) -> String,
+        failLogHead: String,
+        failText: String,
+    ) {
         try {
             val session = sessionStore.session.value
                 ?: throw EmbyException("登录信息已失效，请重新登录")
@@ -3011,7 +3133,7 @@ class PlayerViewModel(
             mediaRejectionProbed = false
             pendingResumeTicks = resumeFromTicks
             resumeApplied = resumeFromTicks <= 0L
-            WbLog.warn(TAG, Playback403Recovery.healedLog(playback.mediaSourceId, resumeFromTicks.ticksToMillis()))
+            WbLog.warn(TAG, healedLine(playback.mediaSourceId, resumeFromTicks.ticksToMillis()))
             if (mpvMode) {
                 startMpvPlayback(playback, resumeFromTicks)
                 return
@@ -3025,13 +3147,13 @@ class PlayerViewModel(
             throw t
         } catch (t: Throwable) {
             // 重建本身没做成（网络/超时）：这已经用掉了本场唯一的一次机会，如实说出来。
-            WbLog.warn(TAG, "播放403：自愈未能完成（" + (t.message ?: t.javaClass.simpleName) + "）")
+            WbLog.warn(TAG, failLogHead + (t.message ?: t.javaClass.simpleName) + "）")
             logLoadingCleared(LoadingLayerTrace.WHY_FAILURE)
             ui = ui.copy(
                 buffering = false,
                 loading = false,
                 playing = false,
-                error = Playback403Recovery.GIVE_UP_TEXT,
+                error = failText,
             )
         }
     }
