@@ -16,7 +16,9 @@ class PlaybackHttpTest {
         val client = PlaybackHttp.client
         assertEquals(0, client.callTimeoutMillis)
         assertEquals(15_000, client.connectTimeoutMillis)
-        assertEquals(30_000, client.readTimeoutMillis)
+        // 媒体读超时 60s（原 30s）：反代/CDN 中途掐断长连接时，30s 无数据就判死 = 用户直接看到
+        // ERROR_CODE_IO_UNSPECIFIED(2000)。理由写在 PlaybackHttp.READ_TIMEOUT_SECONDS 上。
+        assertEquals(60_000, client.readTimeoutMillis)
         assertEquals(30_000, client.writeTimeoutMillis)
     }
 

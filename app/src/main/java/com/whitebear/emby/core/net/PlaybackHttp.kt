@@ -17,8 +17,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  *  - no disk cache: a cached media segment is a corrupt segment after a seek, and every range request
  *    would pay the cache lookup;
- *  - no overall call timeout (media responses stream for minutes) while connect/read/write stay short,
- *    so a dead socket fails in seconds instead of hanging the first frame;
+ *  - no overall call timeout (media responses stream for minutes) while connect stays at 15s, read at
+ *    60s and write at 30s (see READ_TIMEOUT_SECONDS for why the media read timeout is the long one),
+ *    so a dead socket still fails in bounded time instead of hanging the first frame;
  *  - one keep-alive [ConnectionPool] shared by progressive playback and HLS segments, which is what an
  *    HLS transcode session needs to stop re-handshaking for every fragment;
  *  - the app's proxy ([proxyConfig], the same one [EmbyHttp] uses) installed as a `ProxySelector`, so a
@@ -37,7 +38,17 @@ internal object PlaybackHttp {
     private const val TOKEN_HEADER = PlaybackAuth.TOKEN_HEADER
 
     private const val CONNECT_TIMEOUT_SECONDS = 15L
-    private const val READ_TIMEOUT_SECONDS = 30L
+
+    /**
+     * 媒体读超时：**60s**（原 30s）。只放宽这一条，连接/写入与接口栈（[EmbyHttp]）一个数都不动。
+     *
+     * 为什么放宽：4K HDR 直连的码流在反代/CDN 线路上会被中途掐断一阵子（用户现象是"播几分钟报
+     * ERROR_CODE_IO_UNSPECIFIED(2000)"）。30s 无数据就判死，等于把一次"A 线路断了、反代换 B 上游
+     * 还在起流"的中断直接变成用户可见的失败；60s 让这种一分钟内能自愈的断口不弹错误框。
+     * 为什么不能更长：真的死掉的 socket 也不该让用户盯着缓冲圈超过一分钟 —— 超过 60s 由装载重试
+     * （[PlaybackLoadErrorPolicy] 的 5 次指数退避）接手，最坏路径仍有界。
+     */
+    private const val READ_TIMEOUT_SECONDS = 60L
     private const val WRITE_TIMEOUT_SECONDS = 30L
     private const val POOL_MAX_IDLE = 8
     private const val POOL_KEEP_ALIVE_MINUTES = 5L
@@ -270,7 +281,8 @@ internal object PlaybackHttp {
         if (logged.compareAndSet(false, true)) {
             WbLog.warn(
                 TAG,
-                "Exo 数据源：okhttp playback client（connect=15s read=30s retry=on cache=off ua=" + userAgent() + "）",
+                "Exo 数据源：okhttp playback client（connect=" + CONNECT_TIMEOUT_SECONDS + "s read=" +
+                    READ_TIMEOUT_SECONDS + "s retry=on cache=off ua=" + userAgent() + "）",
             )
         }
         // 官方 media3 OkHttp 数据源：Range/206/重定向/InvalidResponseCodeException 都由它负责，
