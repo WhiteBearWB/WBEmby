@@ -39,5 +39,24 @@
 - 支持添加多台服务器；同一服务器可配置多条线路并测速优选
 - 局域网内扫码添加：电视端显示二维码，手机扫码后填写上传回电视端
 
+## 下载
+
+最新版本见 [Releases](https://github.com/WhiteBearWB/WBEmby/releases)。
+
+## 源码与构建
+
+本仓库包含完整源码（Kotlin + Jetpack Compose）：
+
+- 环境：JDK 21、Android SDK（compileSdk 37）、Gradle 9.8.2
+- 构建：`gradle :app:assembleDebug` / `gradle :app:assembleRelease`
+- 单元测试：`gradle :app:testDebugUnitTest`（部分集成测试需要本地 mock 服务器：`node tools/mock-emby/server.js`）
+- 签名：发布包需要自备 `keystore.properties`（格式见 `.gitignore` 中排除的条目）
+
 ## 许可证
-本项目仅供学习交流使用
+
+本项目以 **GNU General Public License v3.0** 发布，全文见 [LICENSE](LICENSE)。
+
+之所以选择 GPL-3.0 而非宽松许可：本项目内置的 **libmpv** 为 GPL-2.0-or-later，按 GPL 条款与 App 一同分发时，
+整个程序必须以 GPL 兼容条款发布。任何再分发或衍生作品同样需要开源。
+
+第三方组件（FFmpeg LGPL、AndroidX Media3 Apache-2.0、libass ISC、ass-kt MIT 等）的许可与源码获取方式见 [NOTICE](NOTICE)。

@@ -1,0 +1,59 @@
+# NOTICE
+
+WBEmby（以下简称"本项目"）是第三方 Emby 客户端，**不是** Emby 官方产品，与 Emby LLC 无从属关系。
+
+**本仓库不包含任何第三方影视内容。** 仓库内 `tools/mock-emby/media/` 下的 MP4/HLS/PNG 全部由
+`tools/mock-emby/gen-assets.js` 用 FFmpeg 现场生成的测试图样与渐变海报（画面为秒数跳动与色块），
+不含任何影视作品片段。运行本项目需要你自己准备并拥有合法访问权的 Emby 服务器与媒体库。
+
+---
+
+## 第三方组件与许可 / Third-party components and licenses
+
+版本号取自 `app/build.gradle.kts` 与 `gradle/libs.versions.toml`，许可取自各组件发布到
+Maven Central / Google Maven 的 POM 元数据（`<licenses>`）与其上游仓库。
+
+| 组件 / Component | 版本 / Version | 许可 / License | 来源 / Source |
+| --- | --- | --- | --- |
+| FFmpeg（静态链接进 `libffmpegJNI.so`，仅音频解码子集） | 6.1.2 | LGPL-2.1-or-later | <https://ffmpeg.org/> · 源码包 <https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz> · 构建参数见 `docs/MEDIA3-FFMPEG-EXTENSION.md` |
+| AndroidX Media3（media3-exoplayer / -hls / -ui / -extractor / -datasource-okhttp） | 1.11.1 | Apache-2.0 | <https://github.com/androidx/media> |
+| AndroidX Media3 `decoder_ffmpeg` 扩展（JNI 源码已随仓库收录于 `third_party/media3-decoder-ffmpeg/`） | 1.11.1 | Apache-2.0 | <https://github.com/androidx/media/tree/1.11.1/libraries/decoder_ffmpeg> |
+| libmpv / mpv（通过预编译 AAR `dev.jdtech.mpv:libmpv` 引入） | AAR 1.0.0 | AAR 包装层 MIT；内嵌 libmpv 原生库为 **GPL-2.0-or-later 或 LGPL-2.1-or-later（取决于上游编译选项）** | AAR：<https://github.com/jarnedemeulemeester/libmpv-android> · 上游播放核心：<https://mpv.io/> · <https://github.com/mpv-player/mpv> |
+| libass（随 ass-kt 的 natives 打包，用于 ASS/SSA 渲染） | 由 ass-kt 0.5.1 提供 | ISC | <https://github.com/libass/libass> |
+| ass-kt / ass-media（libass 的 Kotlin 绑定 + Media3 适配） | 0.5.1 | MIT | <https://github.com/peerless2012/ass-kt> |
+| Kotlin（stdlib / Gradle 插件 / serialization 插件） | 2.4.21 | Apache-2.0 | <https://github.com/JetBrains/kotlin> |
+| Jetpack Compose（compose-bom / ui / foundation / material3 / tooling） | BOM 2026.09.00 | Apache-2.0 | <https://developer.android.com/jetpack/compose> |
+| AndroidX Core KTX | 1.19.1 | Apache-2.0 | <https://developer.android.com/jetpack/androidx/releases/core> |
+| AndroidX Activity Compose | 1.13.0 | Apache-2.0 | <https://developer.android.com/jetpack/androidx/releases/activity> |
+| AndroidX Lifecycle（runtime-compose / viewmodel-compose） | 2.11.0 | Apache-2.0 | <https://developer.android.com/jetpack/androidx/releases/lifecycle> |
+| AndroidX Navigation Compose | 2.10.2 | Apache-2.0 | <https://developer.android.com/jetpack/androidx/releases/navigation> |
+| AndroidX DataStore Preferences | 1.2.1 | Apache-2.0 | <https://developer.android.com/jetpack/androidx/releases/datastore> |
+| Coil 3（coil-compose / coil-network-okhttp） | 3.6.3 | Apache-2.0 | <https://github.com/coil-kt/coil> |
+| OkHttp | 5.5.0 | Apache-2.0 | <https://github.com/square/okhttp> |
+| kotlinx.serialization（json） | 1.12.0 | Apache-2.0 | <https://github.com/Kotlin/kotlinx.serialization> |
+| kotlinx.coroutines（android / test） | 1.11.0 | Apache-2.0 | <https://github.com/Kotlin/kotlinx.coroutines> |
+| ZXing Core（仅生成局域网配对二维码） | 3.5.3 | Apache-2.0 | <https://github.com/zxing/zxing> |
+| Checker Framework `checker-qual`（`compileOnly`，不进入 APK） | 3.43.0 | MIT | <https://github.com/typetools/checker-framework> |
+| JUnit 4（仅单元测试） | 4.13.2 | EPL-1.0 | <https://github.com/junit-team/junit4> |
+
+构建工具链（Android Gradle Plugin 9.4.1、Gradle 9.8.2、Android NDK r27）本身不随二进制分发，
+其许可分别见 <https://developer.android.com/build>、<https://gradle.org/>、<https://developer.android.com/ndk>。
+
+---
+
+## 关于 FFmpeg（LGPL-2.1-or-later）的说明
+
+- 链接进 `app/src/main/jniLibs/armeabi-v7a/libffmpegJNI.so` 的 FFmpeg 是 **6.1.2** 的**音频解码子集**
+  （`--disable-everything` 后逐个 `--enable-decoder`，无 `--enable-gpl`、无 `--enable-nonfree`，
+  `configure` 自报 `License: LGPL version 2.1 or later`）。
+- 对应的 FFmpeg 源码为上游原版，可直接从 <https://ffmpeg.org/releases/ffmpeg-6.1.2.tar.xz> 获取；
+  交叉编译参数、NDK 版本与产物校验值记录在 `docs/MEDIA3-FFMPEG-EXTENSION.md`。
+- 随仓库收录的 JNI 侧源码（`third_party/media3-decoder-ffmpeg/`，Apache-2.0）与上述构建参数一起，
+  构成对该 LGPL 组件进行修改与重新链接所需的完整材料。
+
+## 关于 libmpv（GPL / LGPL）的说明
+
+本项目**不自行编译** mpv：`dev.jdtech.mpv:libmpv` 是从 Maven Central 取用的**预编译 AAR**，
+其原生 `libmpv.so`/`libplayer.so` 的许可状态由该 AAR 的上游构建决定（GPL-2.0-or-later 或
+LGPL-2.1-or-later）。若你打算再分发本项目的二进制，请自行核对该 AAR 的许可并履行相应义务
+（GPL 情形下需要提供对应源码）。上游项目主页与 AAR 仓库见上表。
