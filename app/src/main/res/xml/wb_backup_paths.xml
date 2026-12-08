@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  D5 配置备份：FileProvider 只开放 filesDir/backups/（= core.data.impl.BACKUP_DIR）。
+  分享出去的 content:// URI 只能读到这一个目录，目录之外的文件（包括 wb_session / wb_prefs
+  这两个 DataStore 文件）依然拿不到。
+-->
+<paths>
+    <files-path name="backups" path="backups/" />
+</paths>
