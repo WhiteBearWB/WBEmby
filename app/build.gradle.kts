@@ -17,14 +17,14 @@ android {
 
     defaultConfig {
         applicationId = "com.whitebear.emby"
-        // libmpv ships four ABIs; TVs and this handheld are arm64/armv7, so drop the emulator ones.
+        // The Android TV build targets the 32-bit ARM runtime.
         ndk {
             abiFilters += listOf("armeabi-v7a")
         }
         minSdk = 26
         targetSdk = 37
-        versionCode = 106
-        versionName = "1.0.7"
+        versionCode = 107
+        versionName = "1.0.8"
         resourceConfigurations += listOf("zh", "en")
     }
 

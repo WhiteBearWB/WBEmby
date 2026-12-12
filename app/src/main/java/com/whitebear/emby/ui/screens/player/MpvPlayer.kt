@@ -10,6 +10,7 @@ import com.whitebear.emby.BuildConfig
 import com.whitebear.emby.core.net.PlaybackHttp
 import com.whitebear.emby.core.net.WbLog
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import `is`.xyz.mpv.MPVLib
 
 /** One external subtitle file Emby serves for the current item; mpv loads it with `sub-add`. */
@@ -209,6 +210,9 @@ internal class MpvPlayer(private val appContext: Context) {
     /** The native library is missing for this ABI: stop calling into it instead of retrying forever. */
     @Volatile
     private var nativeBroken = false
+
+    /** Short-lived suppression for properties unavailable during a load or unsupported by this mpv build. */
+    private val failedPropertyReads = ConcurrentHashMap<String, Long>()
 
     @Volatile
     private var attachedSurface: Surface? = null
@@ -822,7 +826,7 @@ internal class MpvPlayer(private val appContext: Context) {
         WbLog.warn(TAG, "libmpv " + SurfaceWaitPolicy.attachLine(viewWidth, viewHeight, surface.isValid))
         if (!surface.isValid) {
             WbLog.warn(TAG, "libmpv 收到无效 Surface（isValid=false），等下一个回调")
-            return SurfaceAttachResult.FAILED
+            return SurfaceAttachResult.WAITING_SURFACE
         }
         if (!MpvInitOrder.mayAttach(surfacePresent = true, width = viewWidth, height = viewHeight)) {
             // 尺寸还是 0：**不 attach、不 init**。wid 是 init 之前的选项，一旦拿 0x0 建了 VO，
@@ -1048,29 +1052,22 @@ internal class MpvPlayer(private val appContext: Context) {
     private fun delayText(ms: Int): String = formatSeconds(ms / 1000.0)
 
     /**
-     * Reads `time-pos`/`duration`/`pause` straight from libmpv. The property observers are the
-     * primary source, but they only fire on change and are delivered from mpv's event thread; this
-     * poll keeps the on-screen clock honest even if an observer notification is missed.
+     * Samples cache and throughput properties from libmpv. Position, duration, pause, and buffering
+     * are observer-backed, so reading them again on every poll would only add redundant JNI calls.
      *
      * 它自己跑在 [native] 线程上（[startNativePoll]），所以这一串 JNI 读不再占主线程：以前它由
      * 播放器 UI 的 300ms ticker 调用，等于每 300ms 在主线程上做 6 次 JNI 属性读。
      */
     private fun syncFromPlayer() {
         if (!live) return
-        val position = readDouble("time-pos")
-        if (position != null && position.isFinite() && position >= 0.0) positionSeconds = position
         // 音频首帧（近似）：音频时钟第一次 > 0 就是"有声音"的那一刻。只在这一拍还没采到时多读一项
-        // （`audio-pts` 读不到就用手上的 time-pos），采到之后这项开销消失。
+        // （`audio-pts` 读不到就用观察器维护的 time-pos），采到之后这项开销消失。
         if (audioFirstFrameAtMs == 0L) {
-            val audioPts = readDouble("audio-pts") ?: position
-            if (audioPts != null && audioPts.isFinite() && audioPts > 0.0) {
+            val audioPts = readDouble("audio-pts") ?: positionSeconds
+            if (audioPts.isFinite() && audioPts > 0.0) {
                 audioFirstFrameAtMs = SystemClock.elapsedRealtime()
             }
         }
-        val length = readDouble("duration")
-        if (length != null && length.isFinite() && length > 0.0) durationSeconds = length
-        val cached = readBoolean("paused-for-cache")
-        if (cached != null) buffering = cached
         // 缓存深度（进度条上那段"已缓存"）和测速来源的原始读数一起读。四个候选属性各一次 JNI 读：
         // 上一轮只读 cache-speed，读不到就整段没有数字；现在每一拍都按实际读得到的那一条换算。
         val cacheTime = readDouble("demuxer-cache-time")
@@ -1082,8 +1079,6 @@ internal class MpvPlayer(private val appContext: Context) {
             cacheTimeSeconds = cacheTime?.takeIf { it.isFinite() && it >= 0.0 },
             fileSize = readDouble("file-size")?.takeIf { it.isFinite() && it > 0.0 },
         )
-        val pausedNow = readBoolean("pause")
-        if (pausedNow != null) paused = pausedNow
         // 稳态诊断行挂在这一拍上（原生线程）：节流 5s、plan 变更立刻打，见 [logPlaybackDiagnostics]。
         logPlaybackDiagnostics()
     }
@@ -1376,16 +1371,34 @@ internal class MpvPlayer(private val appContext: Context) {
         }
     }
 
-    private fun <T> readNative(what: String, block: () -> T?): T? {
+    private fun <T> readProperty(type: String, name: String, block: () -> T?): T? {
         if (nativeBroken) return null
+        val key = type + ':' + name
+        val now = SystemClock.elapsedRealtime()
+        val blockedUntil = failedPropertyReads[key]
+        if (blockedUntil != null) {
+            if (blockedUntil > now) return null
+            failedPropertyReads.remove(key, blockedUntil)
+        }
         return try {
-            block()
+            val value = block()
+            if (value == null) {
+                failedPropertyReads[key] = SystemClock.elapsedRealtime() + FAILED_PROPERTY_CACHE_MS
+            } else {
+                failedPropertyReads.remove(key)
+            }
+            value
         } catch (e: LinkageError) {
-            markNativeBroken(what, e)
+            markNativeBroken("get " + name, e)
             null
         } catch (t: Throwable) {
+            failedPropertyReads[key] = SystemClock.elapsedRealtime() + FAILED_PROPERTY_CACHE_MS
             null
         }
+    }
+
+    private fun clearFailedPropertyReads() {
+        failedPropertyReads.clear()
     }
 
     private fun markNativeBroken(what: String, error: Throwable) {
@@ -2134,6 +2147,7 @@ internal class MpvPlayer(private val appContext: Context) {
 
     private fun doLoad(url: String, startSeconds: Double, seekSeconds: Double) {
         awaitingFileLoaded = true
+        clearFailedPropertyReads()
         pictureVisible = false
         loadGeneration++
         positionSeconds = startSeconds
@@ -2268,8 +2282,8 @@ internal class MpvPlayer(private val appContext: Context) {
 
     /**
      * The single "the stream is open" worker. mpv's FILE_LOADED and the picture evidence below are two
-     * independent proofs of the same fact, so they run identical work and differ only in which
-     * callback (and log line) the owner gets.
+     * independent proofs that the stream opened and should receive identical track/subtitle work.
+     * Neither event alone confirms that a video frame reached the output.
      */
     private fun handleFileLoaded(fromPicture: Boolean = false) {
         if (released) return
@@ -2288,21 +2302,20 @@ internal class MpvPlayer(private val appContext: Context) {
         }
         WbLog.warn(
             TAG,
-            "mpv loadfile 完成：track-list=" + (readInt("track-list/count") ?: 0) + " 条（耗时=" + loadMs + "ms）",
+            "mpv loadfile 已打开（耗时=" + loadMs + "ms）",
         )
         val seek = pendingSeekSeconds
         pendingSeekSeconds = 0.0
-        if (seek > 0.5) {
-            callNative("seek") { MPVLib.command(arrayOf("seek", formatSeconds(seek), "absolute")) }
-            WbLog.warn(TAG, "libmpv 重建后回到 " + formatSeconds(seek) + "s")
-        }
-        addExternalSubtitles()
-        applySubtitleSelection()
-        scheduleSubtitleRetry(SUBTITLE_RETRY_ATTEMPTS)
-        // 纯日志（十几到几十次属性读），排进原生线程，别在首帧那一帧占主线程。
         val stage = if (fromPicture) "picture" else "file-loaded"
         native.post {
             if (!live) return@post
+            if (seek > 0.5) {
+                callNative("seek") { MPVLib.command(arrayOf("seek", formatSeconds(seek), "absolute")) }
+                WbLog.warn(TAG, "libmpv 重建后回到 " + formatSeconds(seek) + "s")
+            }
+            addExternalSubtitles()
+            applySubtitleSelection()
+            scheduleSubtitleRetry(SUBTITLE_RETRY_ATTEMPTS)
             logVideoOutput(stage)
             // sub-visibility 防御（只在它真被改成 no 时写回并留一行）先跑，取证行看到的才是修好之后的值。
             ensureSubVisibility()
@@ -2316,13 +2329,13 @@ internal class MpvPlayer(private val appContext: Context) {
 
     /**
      * Picture-based readiness. This mpv build delivers neither FILE_LOADED channel (no MPV_EVENT and no
-     * "file-loaded" property), so without this the owner's `loading` never clears and its loading mask
-     * covers a perfectly running video. Three signals qualify - a probe sample hit, `vo-configured`
-     * first turning true, and `time-pos` first moving past zero - and all of them funnel here.
+     * "file-loaded" property), so a video-output probe is also required to clear the owner's loading
+     * state. Only repeated samples with a selected video track, configured VO, and non-zero output size
+     * qualify as picture evidence.
      *
      * [fileLoadedGeneration] is the idempotency flag: it moves with every `loadfile`, so a reload
-     * notifies again and nothing notifies twice. [awaitingFileLoaded] gates out the one false positive,
-     * a `vo-configured` that turns true from the attached Surface before any file is open.
+     * notifies again and nothing notifies twice. [awaitingFileLoaded] excludes callbacks from before
+     * the current load.
      */
     private fun onPictureReady(source: String) {
         if (released || !live) return
@@ -2406,7 +2419,7 @@ internal class MpvPlayer(private val appContext: Context) {
         if (!subtitlesWanted || attempt <= 0) return
         val generation = loadGeneration
         val used = SUBTITLE_RETRY_ATTEMPTS - attempt + 1
-        main.postDelayed({
+        native.postDelayed({
             if (released || !live || !subtitlesWanted) return@postDelayed
             if (generation != loadGeneration) return@postDelayed
             val current = readString("sid")
@@ -3325,7 +3338,8 @@ internal class MpvPlayer(private val appContext: Context) {
                 // Second FILE_LOADED channel: the property, in case the event never reaches us.
                 "file-loaded" -> if (value) main.post { onFileLoadedSignal("property") } else Unit
 
-                "vo-configured" -> if (value) main.post { onPictureReady("vo-configured") } else Unit
+                // VO setup can complete before the first decoded frame. Probe samples confirm output.
+                "vo-configured" -> Unit
                 else -> Unit
             }
         }
@@ -3516,24 +3530,20 @@ internal class MpvPlayer(private val appContext: Context) {
         when (name) {
             "time-pos" -> {
                 positionSeconds = value
-                // The clock only advances once a file is really open, so this is picture evidence as
-                // well - the third channel for builds that never deliver FILE_LOADED.
-                // `awaitingFileLoaded` is only a hint here: the real gate is re-checked on main, this
-                // just keeps the once-per-tick post off the queue for the rest of the playback.
-                if (value > 0.0 && awaitingFileLoaded) main.post { onPictureReady("time-pos=" + formatSeconds(value)) }
+                // Playback clock movement can come from audio-only media and is not frame evidence.
             }
 
             "duration" -> durationSeconds = value
         }
     }
 
-    private fun readInt(name: String): Int? = readNative("get " + name) { MPVLib.getPropertyInt(name) }
+    private fun readInt(name: String): Int? = readProperty("int", name) { MPVLib.getPropertyInt(name) }
 
-    private fun readDouble(name: String): Double? = readNative("get " + name) { MPVLib.getPropertyDouble(name) }
+    private fun readDouble(name: String): Double? = readProperty("double", name) { MPVLib.getPropertyDouble(name) }
 
-    private fun readBoolean(name: String): Boolean? = readNative("get " + name) { MPVLib.getPropertyBoolean(name) }
+    private fun readBoolean(name: String): Boolean? = readProperty("boolean", name) { MPVLib.getPropertyBoolean(name) }
 
-    private fun readString(name: String): String? = readNative("get " + name) { MPVLib.getPropertyString(name) }
+    private fun readString(name: String): String? = readProperty("string", name) { MPVLib.getPropertyString(name) }
 
     private fun formatSeconds(seconds: Double): String = String.format(java.util.Locale.US, "%.3f", seconds)
 
@@ -3552,6 +3562,8 @@ internal class MpvPlayer(private val appContext: Context) {
         /** 原生属性轮询：起播阶段密（喂 200ms 的速度采样），出画面之后稀（只要够刷时钟）。 */
         const val NATIVE_POLL_STARTUP_MS = 150L
         const val NATIVE_POLL_MS = 400L
+        /** Avoid retrying an unavailable property on every diagnostics poll. */
+        const val FAILED_PROPERTY_CACHE_MS = 750L
         const val MPV_SUB = "sub"
         const val MPV_VIDEO = "video"
 

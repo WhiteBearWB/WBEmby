@@ -87,10 +87,14 @@ internal fun DetailTrackDrawer(
     onColumnFocus: (String) -> Unit,
     onColumnReveal: (String) -> Unit,
     modifier: Modifier = Modifier,
+    firstFocusRequester: FocusRequester? = null,
     playFocus: FocusRequester? = null,
+    onExitUp: (() -> Unit)? = null,
+    onExitDown: (() -> Unit)? = null,
 ) {
     val focusManager = LocalFocusManager.current
     val requesters = remember { List(DrawerColumn.entries.size) { FocusRequester() } }
+    val firstColumnFocus = firstFocusRequester ?: requesters[0]
     // 只有一个展开位：展开 B 就自动收起 A，屏幕上永远不会同时出现两份长列表。
     var interaction by remember { mutableStateOf(DrawerInteraction()) }
     // 列高 = 「继续播放」按钮高度（同一测量来源，见 DetailParts.detailButtonHeight）。
@@ -102,12 +106,18 @@ internal fun DetailTrackDrawer(
     /** 换列：先收起当前列，再把焦点交给目标列。 */
     fun focusColumn(target: Int) {
         interaction = interaction.close()
-        runCatching { requesters[target].requestFocus() }
+        runCatching {
+            if (target == 0) firstColumnFocus.requestFocus() else requesters[target].requestFocus()
+        }
     }
 
     /** 未展开时按 ↑：显式回到播放按钮那一排；按钮此刻不可聚焦（禁用）才退回二维搜索。 */
     fun exitUp() {
-        val requested = playFocus != null && runCatching { playFocus.requestFocus() }.isSuccess
+        if (onExitUp != null) {
+            onExitUp()
+            return
+        }
+        val requested = playFocus != null && runCatching { playFocus.requestFocus() }.getOrDefault(false)
         if (!requested) focusManager.moveFocus(FocusDirection.Up)
     }
 
@@ -126,7 +136,9 @@ internal fun DetailTrackDrawer(
         // 不可展开的列（置灰）：按确定什么都不发生，也不发贴合/滚动。
         if (!wasOpen && result.state.expanded == null) return
         // 选完把焦点留在这一列上，用户可以直接接着按上/下换项。
-        if (wasOpen) runCatching { requesters[index].requestFocus() }
+        if (wasOpen) runCatching {
+            if (index == 0) firstColumnFocus.requestFocus() else requesters[index].requestFocus()
+        }
         onColumnReveal(column.title)
     }
 
@@ -165,9 +177,12 @@ internal fun DetailTrackDrawer(
                     onColumnReveal(column.title)
                     true
                 } else {
-                    // 未展开时向下的落点是内容区（季 / 剧集 / 相关影片）：交给二维焦点搜索，
-                    // 它会落在这些行里几何最近的那一项上，页面侧的 focusedBlock 再负责贴合。
-                    focusManager.moveFocus(FocusDirection.Down)
+                    if (onExitDown != null) {
+                        onExitDown()
+                        true
+                    } else {
+                        focusManager.moveFocus(FocusDirection.Down)
+                    }
                 }
             }
 
@@ -213,7 +228,7 @@ internal fun DetailTrackDrawer(
                     cursor = if (interaction.isOpen(column)) interaction.cursor else -1,
                     width = columnWidth,
                     cardHeight = cardHeight,
-                    focusRequester = requesters[index],
+                    focusRequester = if (index == 0) firstColumnFocus else requesters[index],
                     onKey = { event -> handleKey(index, columnState, event) },
                     onActivate = { activate(index, columnState) },
                     onFocused = { focused ->

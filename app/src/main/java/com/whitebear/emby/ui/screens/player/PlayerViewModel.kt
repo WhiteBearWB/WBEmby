@@ -664,6 +664,8 @@ class PlayerViewModel(
     private var assRetryUsed = false
     private var mpvFileLoaded = false
     private var mpvEndedHandled = false
+    /** END_FILE can arrive before the file-loaded property on the native callback thread. */
+    private var mpvEndFileGraceJob: Job? = null
     private var mpvPendingUrl: String? = null
     private var mpvResumeSeconds = 0.0
 
@@ -1584,6 +1586,10 @@ class PlayerViewModel(
      * [MpvHardwareMemory.reuseLine]。既不因为一次升级丢掉结论，也不会每场都重探。
      */
     private fun hardwareMemoryVerdict(): Boolean? {
+        // 显式选择 MPV 时重新验证硬件档。历史的“硬件不可用”记录可能来自旧的 Surface
+        // 生命周期或旧版 VO 阶梯，直接跳过硬件档会让本来可用的设备先走数秒软件探测。
+        // 当前播放若确实所有硬件档都失败，MpvPlayer 会在本场回调新的结论并继续软件档。
+        if (forcedEngine() == ENGINE_MPV && !mpvMode && !mpvFallbackUsed) return null
         val judgment = MpvHardwareMemory.judge(
             raw = MpvHardwarePrefs.read(appContext),
             ladderVersion = VO_PLAN_TABLE_VERSION,
@@ -1706,16 +1712,26 @@ class PlayerViewModel(
      * 只有它在，`mpvVoPlan` 才代表"这套方案表量出来的结论"。硬件档判据
      * （[VoPlans.hardwareVerdict]）读的就是这个值，不能读裸偏好。
      */
-    private fun mpvPinnedPlanNow(): String? =
-        if (mpvSupportTrusted() == true) prefs.mpvVoPlan else null
+    private fun mpvPinnedPlanNow(): String? {
+        // 用户显式选择 MPV 时，首场播放必须重新验证旧方案。旧版曾把 gpu-soft
+        // 固化为 pinned，导致后续播放永远跳过硬件档，即使当前设备已经能正常使用硬解。
+        // 本场若已经发生过 MPV 回退，则保留既有回退状态，避免在同一场播放重复探测。
+        if (forcedEngine() == ENGINE_MPV && !mpvFallbackUsed) return null
+        return if (mpvSupportTrusted() == true) prefs.mpvVoPlan else null
+    }
 
     /**
      * The libmpv picture verdict as it applies to **this** build: a stamp mismatch degrades the stored
      * answer to `null` (= never probed), which is what allows exactly one fresh attempt instead of a
      * permanent ban. [mpvFallbackUsed] stays a per-playback gate and is handled by the callers.
      */
-    private fun mpvVideoSupportedNow(): Boolean? =
-        if (mpvSupportTrusted() == true) prefs.mpvVideoSupported else null
+    private fun mpvVideoSupportedNow(): Boolean? {
+        // 用户显式选择 MPV 时，旧的失败结论不能在真正启动前把引擎拦截掉。
+        // 这类结论来自历史 VO 探测，可能对应旧 APK、旧 Surface 生命周期或一次瞬态失败。
+        // 让本场先实际启动并重新探测，只有当前这次启动失败后才由回退路径决定是否切换。
+        if (forcedEngine() == ENGINE_MPV && !mpvMode && !mpvFallbackUsed) return null
+        return if (mpvSupportTrusted() == true) prefs.mpvVideoSupported else null
+    }
 
     /**
      * 引擎判定阶梯，返回 `engine to 原因`，一次 load 只判一次。顺序本身就是需求（[EngineLadder] 里钉住）：
@@ -1945,6 +1961,8 @@ class PlayerViewModel(
         markMpvPlaying(true)
         mpvFileLoaded = false
         mpvEndedHandled = false
+        mpvEndFileGraceJob?.cancel()
+        mpvEndFileGraceJob = null
         mpvResumeSeconds = seekTicks.ticksToMillis().coerceAtLeast(0L) / 1000.0
         val resumeMs = seekTicks.ticksToMillis().coerceAtLeast(0L)
         resetLoadingConvergence()
@@ -2017,9 +2035,11 @@ class PlayerViewModel(
         backend.onBufferingChanged = { buffering ->
             if (!released && mpvMode) ui = ui.copy(buffering = buffering)
         }
-        // Both "playable" channels - mpv's FILE_LOADED and the picture evidence from MpvPlayer - land in
-        // the same place, so `loading` cannot depend on an event this build may never deliver.
-        backend.onFileLoaded = { onMpvReady(fromPicture = false) }
+        // Opening a container is not proof that video reached the display. Keep FILE_LOADED for
+        // end-file accounting while the loading state waits for confirmed output below.
+        backend.onFileLoaded = {
+            if (!released && mpvMode) mpvFileLoaded = true
+        }
         backend.onPictureReady = { onMpvReady(fromPicture = true) }
         backend.onEndFile = { onMpvEndFile() }
         // mpv 的 track-list/sid 动了就对齐一次：外挂轨 sub-add 进来、mpv 自己把 sid 改成别的值，都会
@@ -2060,7 +2080,7 @@ class PlayerViewModel(
             "libmpv 播放微调：decode=" + DecodeMode.label(prefs.decodeMode) +
                 " audio-delay=" + prefs.audioDelayMs + "ms 缩放=" + ScaleMode.label(prefs.scaleMode),
         )
-        backend.start(prefs.mpvVoPlan) { ok ->
+        backend.start(mpvPinnedPlanNow()) { ok ->
             if (ok || released || !mpvMode) return@start
             mpvFallbackUsed = true
             WbLog.warn(TAG, "libmpv 不可用，已回退内置 ExoPlayer")
@@ -2135,6 +2155,11 @@ class PlayerViewModel(
                         TAG,
                         "libmpv surface 尺寸未到，暂不绑定（仍是 mpv，不回退）：等尺寸回调后重试",
                     )
+                }
+
+                SurfaceAttachResult.WAITING_SURFACE -> {
+                    mpvSurfaceAttached = false
+                    WbLog.warn(TAG, "libmpv Surface 暂不可用，保留实例并等待下一次窗口回调")
                 }
 
                 SurfaceAttachResult.FAILED -> {
@@ -2314,10 +2339,8 @@ class PlayerViewModel(
     }
 
     /**
-     * libmpv is playable. [fromPicture] is true when the verdict came from MpvPlayer's picture evidence
-     * (probe sample hit, `vo-configured`, first positive `time-pos`) instead of mpv's FILE_LOADED - on
-     * this device FILE_LOADED is never delivered, so that is the normal path and the only one that can
-     * clear [loading]. Everything else (position, duration, progress reporting) is shared.
+     * libmpv has confirmed playable output. This callback is driven by the video-output probe, not by
+     * FILE_LOADED, which only marks the container as opened for end-file accounting.
      */
     private fun onMpvReady(fromPicture: Boolean) {
         if (released || !mpvMode) return
@@ -2383,10 +2406,19 @@ class PlayerViewModel(
     private fun onMpvEndFile() {
         if (released || !mpvMode || mpvEndedHandled) return
         if (!mpvFileLoaded) {
-            // END_FILE without a preceding FILE_LOADED means mpv could not open the stream at all.
-            fallbackToExoPlayer("END_FILE 之前没有 FILE_LOADED")
+            // Native event delivery is asynchronous. Give the file-loaded property a short window
+            // to arrive before treating an otherwise valid stream as an MPV startup failure.
+            if (mpvEndFileGraceJob?.isActive != true) {
+                val generation = mpvLoadGeneration
+                mpvEndFileGraceJob = scope.launch {
+                    delay(350L)
+                    if (released || !mpvMode || mpvEndedHandled || generation != mpvLoadGeneration) return@launch
+                    if (!mpvFileLoaded) fallbackToExoPlayer("END_FILE 之前没有 FILE_LOADED") else onMpvEndFile()
+                }
+            }
             return
         }
+        mpvEndFileGraceJob = null
         mpvEndedHandled = true
         ui = ui.copy(buffering = false, playing = false)
         handleEnded()
@@ -3939,6 +3971,8 @@ class PlayerViewModel(
             return
         }
         countdownJob?.cancel()
+        mpvEndFileGraceJob?.cancel()
+        mpvEndFileGraceJob = null
         pendingNextUp = null
         ui = ui.copy(ended = false, nextUpTitle = null, countdown = 0, positionMs = 0L)
         if (mpvMode) {

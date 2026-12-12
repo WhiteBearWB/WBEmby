@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
@@ -569,13 +570,14 @@ fun PeopleRow(
     people: List<PersonDto>,
     onOpenPerson: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier,
+    rowState: LazyListState = rememberLazyListState(),
+    firstFocusRequester: FocusRequester? = null,
 ) {
     val cast = people.filter { !it.name.isNullOrBlank() }.take(16)
     if (cast.isEmpty()) return
-    val rowState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     // 第一个演员的常驻焦点锚点（不是一次性锚点：每次从行外进来都用它）。
-    val firstCastFocus = remember { FocusRequester() }
+    val firstCastFocus = firstFocusRequester ?: remember { FocusRequester() }
     var rowHasFocus by remember { mutableStateOf(false) }
     // "本次进入"的序号：入口落焦只在它变化时做一次。
     var entryCount by remember { mutableStateOf(0) }
@@ -594,8 +596,8 @@ fun PeopleRow(
     ) {
         // 入口显式点名 index 0。写在协程里而不是直接写在 onFocusChanged 里：焦点分发过程中
         // 再发一次焦点请求会被丢掉，等这次组合走完再点名才落得下来。
-        LaunchedEffect(entryCount) {
-            if (entryCount == 0) return@LaunchedEffect
+        LaunchedEffect(entryCount, rowHasFocus) {
+            if (entryCount == 0 || !rowHasFocus) return@LaunchedEffect
             // 这一行停在上次的位置时 index 0 可能没进组合（懒加载），requester 就没有挂载点：
             // 先把行首拉回来（只为让第一项可见），等这一帧布局落地再点名。
             if (rowState.layoutInfo.visibleItemsInfo.none { it.index == 0 }) {
@@ -781,10 +783,36 @@ private val WideSkeletonCardWidth = 232.dp
  * 海报尺寸、行高、标题样式、卡间距与改动前**完全一致**：这里只换了"怎么滚"。
  */
 @Composable
-fun SimilarRow(items: List<ItemDto>, onOpenDetail: (String) -> Unit, modifier: Modifier = Modifier) {
+fun SimilarRow(
+    items: List<ItemDto>,
+    onOpenDetail: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    listState: LazyListState = rememberVisibleOnlyRowState(),
+    firstFocusRequester: FocusRequester? = null,
+) {
     if (items.isEmpty()) return
-    val listState = rememberVisibleOnlyRowState()
-    Column(modifier) {
+    val firstSimilarFocus = firstFocusRequester ?: remember { FocusRequester() }
+    var rowHasFocus by remember { mutableStateOf(false) }
+    var entryCount by remember { mutableStateOf(0) }
+    Column(
+        modifier.onFocusChanged { focus ->
+            when {
+                focus.hasFocus && !rowHasFocus -> {
+                    rowHasFocus = true
+                    entryCount++
+                }
+                !focus.hasFocus && rowHasFocus -> rowHasFocus = false
+            }
+        },
+    ) {
+        LaunchedEffect(entryCount, rowHasFocus) {
+            if (entryCount == 0 || !rowHasFocus) return@LaunchedEffect
+            if (listState.layoutInfo.visibleItemsInfo.none { it.index == 0 }) {
+                runCatching { listState.scrollToItem(0) }
+                withFrameNanos { }
+            }
+            runCatching { firstSimilarFocus.requestFocus() }
+        }
         DetailSectionHeader("你可能还喜欢")
         ProvideSpringRowScroll(listState) {
             LazyRow(
@@ -796,11 +824,15 @@ fun SimilarRow(items: List<ItemDto>, onOpenDetail: (String) -> Unit, modifier: M
                 ),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
-                itemsIndexed(items) { _, item ->
+                itemsIndexed(items) { index, item ->
                     PosterCard(
                         item = item,
                         onClick = { onOpenDetail(item.id) },
                         width = uiDp(SimilarCardWidth),
+                        focusRequester = if (index == 0) firstSimilarFocus else null,
+                        modifier = Modifier.onFocusChanged {
+                            if (it.isFocused) Log.d("Detail", "推荐焦点：index=" + index)
+                        },
                     )
                 }
             }

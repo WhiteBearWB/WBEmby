@@ -30,7 +30,8 @@ shots/
 ref/
 shots-*/
 
-# ---------- release staging kept outside the repo ----------
+# ---------- release staging (APK / notes / key backup) ----------
+release/
 WBEmbyRelease/
 
 # ---------- mock Emby server runtime state (pid, logs, session dumps) ----------

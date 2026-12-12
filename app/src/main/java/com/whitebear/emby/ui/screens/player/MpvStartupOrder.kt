@@ -139,6 +139,9 @@ internal enum class SurfaceAttachResult {
     /** Surface 在，但宽高还有 0：不 attach、不 init，等尺寸回调后用同一个 Surface 重试。 */
     WAITING_SIZE,
 
+    /** Surface has not become valid yet; retain it and wait for the next lifecycle callback. */
+    WAITING_SURFACE,
+
     /** 真的绑不上（无效 Surface / 句柄建不出来 / init 失败）：走既有回退。 */
     FAILED,
 }

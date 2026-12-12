@@ -33,6 +33,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
@@ -86,6 +88,7 @@ fun SeriesSection(
     pendingEpisodeId: String?,
     onEpisodeFocus: (ItemDto) -> Unit,
     onEpisodePress: (ItemDto) -> Unit,
+    firstFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -134,6 +137,7 @@ fun SeriesSection(
                         EpisodeCard(
                             episode = episode,
                             pending = episode.id == pendingEpisodeId,
+                            focusRequester = if (index == 0) firstFocusRequester else null,
                             // 按 OK / 点击只把"想播这一集"表达给页面：第一次是选中，第二次才是开播。
                             onClick = { onEpisodePress(episode) },
                             onFocusChanged = { focused ->
@@ -175,7 +179,11 @@ private val SeasonCardWidth = 104.dp
  * 焦点链上就不会出现一个空的"季"标题。
  */
 @Composable
-fun SeasonSection(state: DetailState, modifier: Modifier = Modifier) {
+fun SeasonSection(
+    state: DetailState,
+    firstFocusRequester: FocusRequester? = null,
+    modifier: Modifier = Modifier,
+) {
     if (state.seasons.isEmpty()) return
     val rowState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -202,6 +210,7 @@ fun SeasonSection(state: DetailState, modifier: Modifier = Modifier) {
                     onClick = {
                         if (!selected) scope.launch { state.selectSeason(season.id) }
                     },
+                    focusRequester = if (index == 0) firstFocusRequester else null,
                     onFocused = {
                         // 横向逐季移动时把当前季带回视口，焦点环不会跑到屏幕外。
                         // 焦点落在这里**不改选中态**，也不动抽屉归属（见 drawerOwnerItemId）。
@@ -234,6 +243,7 @@ private fun SeasonPosterCard(
     selected: Boolean,
     onClick: () -> Unit,
     onFocused: () -> Unit = {},
+    focusRequester: FocusRequester? = null,
 ) {
     val shape = RoundedCornerShape(WbDimens.PosterCorner)
     var focused by remember(season.id) { mutableStateOf(false) }
@@ -245,6 +255,7 @@ private fun SeasonPosterCard(
     Column(
         modifier = Modifier
             .width(uiDp(SeasonCardWidth))
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged {
                 focused = it.isFocused
                 if (it.isFocused) onFocused()
@@ -349,6 +360,7 @@ private fun EpisodeCard(
     onClick: () -> Unit,
     onFocusChanged: (Boolean) -> Unit = {},
     pending: Boolean = false,
+    focusRequester: FocusRequester? = null,
 ) {
     val shape = RoundedCornerShape(WbDimens.PosterCorner)
     var focused by remember { mutableStateOf(false) }
@@ -358,6 +370,7 @@ private fun EpisodeCard(
     Column(
         modifier = Modifier
             .width(uiDp(EpisodeCardWidth))
+            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .onFocusChanged {
                 focused = it.isFocused
                 onFocusChanged(it.isFocused)

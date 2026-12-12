@@ -56,16 +56,9 @@ object MPVLib {
 
     val isAvailable: Boolean get() = handle != null
 
-    /** Set by the player: receives mpv events (file loaded / end file) on the main thread. */
+    /** Set by the player: receives mpv events (file loaded / end file). */
     @Volatile
     var eventListener: ((Int) -> Unit)? = null
-
-    private val events = java.util.concurrent.CopyOnWriteArrayList<Int>()
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
-
-    private fun notifyProperty(property: String) {
-        mainHandler.post { eventObservers.forEach { runCatching { it.eventProperty(property) } } }
-    }
 
     /**
      * Creates the native handle.
@@ -79,29 +72,33 @@ object MPVLib {
         val created = dev.jdtech.mpv.MPVLib.create(context) ?: return false
         created.addObserver(object : dev.jdtech.mpv.MPVLib.EventObserver {
             override fun eventProperty(property: String) {
-                mainHandler.post { eventObservers.forEach { runCatching { it.eventProperty(property) } } }
+                if (handle !== created) return
+                eventObservers.forEach { runCatching { it.eventProperty(property) } }
             }
 
             override fun eventProperty(property: String, value: Long) {
-                mainHandler.post { eventObservers.forEach { runCatching { it.eventProperty(property, value) } } }
+                if (handle !== created) return
+                eventObservers.forEach { runCatching { it.eventProperty(property, value) } }
             }
 
             override fun eventProperty(property: String, value: Double) {
-                mainHandler.post { eventObservers.forEach { runCatching { it.eventProperty(property, value) } } }
+                if (handle !== created) return
+                eventObservers.forEach { runCatching { it.eventProperty(property, value) } }
             }
 
             override fun eventProperty(property: String, value: Boolean) {
-                mainHandler.post { eventObservers.forEach { runCatching { it.eventProperty(property, value) } } }
+                if (handle !== created) return
+                eventObservers.forEach { runCatching { it.eventProperty(property, value) } }
             }
 
             override fun eventProperty(property: String, value: String) {
-                mainHandler.post { eventObservers.forEach { runCatching { it.eventProperty(property, value) } } }
+                if (handle !== created) return
+                eventObservers.forEach { runCatching { it.eventProperty(property, value) } }
             }
 
             override fun event(eventId: Int) {
-                events += eventId
-                val listener = eventListener
-                if (listener != null) mainHandler.post { listener(eventId) }
+                if (handle !== created) return
+                eventListener?.invoke(eventId)
             }
         })
         runCatching {

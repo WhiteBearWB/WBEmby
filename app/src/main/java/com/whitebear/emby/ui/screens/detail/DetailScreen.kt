@@ -2,6 +2,7 @@ package com.whitebear.emby.ui.screens.detail
 
 import android.util.Log
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -26,10 +27,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -45,6 +52,7 @@ import com.whitebear.emby.ui.components.ErrorState
 import com.whitebear.emby.ui.components.FocusFrameOverlay
 import com.whitebear.emby.ui.components.LocalFocusFrameController
 import com.whitebear.emby.ui.components.rememberFocusFrameController
+import com.whitebear.emby.ui.components.rememberVisibleOnlyRowState
 import com.whitebear.emby.ui.components.WbIconButton
 import com.whitebear.emby.ui.components.WbSoftCaption
 import com.whitebear.emby.ui.components.detailFocusLogLine
@@ -56,6 +64,7 @@ import com.whitebear.emby.ui.theme.LocalUiAnimations
 import com.whitebear.emby.ui.theme.WbColor
 import com.whitebear.emby.ui.theme.WbDimens
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -281,6 +290,9 @@ private const val BlockSeasons = 4
 private const val BlockPeople = 5
 private const val BlockSimilar = 6
 
+/** 焦点节点因懒加载晚一帧挂载时的短暂重试窗口。 */
+private const val DetailFocusRetryFrames = 12
+
 /** 区块身份进「详情回顶」日志时的可读名。 */
 private fun blockLabel(block: Int): String = when (block) {
     BlockActions -> "动作行"
@@ -370,6 +382,14 @@ private fun DetailBody(
     // 同一行内横向换按钮（播放 → 从头播放 → 已看 → 收藏）一律不发任何滚动命令。
     var focusedBlock by remember { mutableStateOf(NoBlock) }
     var revealJob by remember { mutableStateOf<Job?>(null) }
+    var navigationJob by remember { mutableStateOf<Job?>(null) }
+    var pendingBlock by remember { mutableStateOf<Int?>(null) }
+    var queuedBlock by remember { mutableStateOf<Int?>(null) }
+    // 区块导航必须落到真实可聚焦的第一张卡片。区块外层 Column 只负责滚动和焦点记账，
+    // 不能作为 FocusRequester 的目标。
+    val firstContentFocus = remember { List(SimilarIndex + 1) { FocusRequester() } }
+    val peopleRowState = rememberLazyListState()
+    val similarRowState = rememberVisibleOnlyRowState()
     // 各纵向区块的高度（px）：滚到深处后标题区不再组合，"到 offset = 0 还差多少"就只能靠
     // "首可见区块上方那些区块的高度之和"算出来（见 detailScrollOffsetPx）。只在算纵向位移的
     // 那几次回调里记账，不按帧采样，所以没有额外的每帧开销。
@@ -634,7 +654,8 @@ private fun DetailBody(
         val from = blockLabel(focusedBlock)
         focusedBlock = BlockActions
         // 选中态不在这里动：焦点离开集列表到按钮行，选中的那一集与抽屉里它的片源都保留。
-        if (entering) returnToTop(from) else revealBlock(ActionsIndex, label, allowScroll = false)
+        if (entering && navigationJob?.isActive != true) returnToTop(from)
+        else if (!entering) revealBlock(ActionsIndex, label, allowScroll = false)
     }
 
     /**
@@ -646,29 +667,161 @@ private fun DetailBody(
      */
     fun onOptionsFocus(label: String) {
         val entering = focusedBlock != BlockOptions
+        val from = blockLabel(focusedBlock)
         focusedBlock = BlockOptions
         // 选中态同样不动：抽屉一直对着选中的那一集（[drawerOwnerItemId] 只看选中，不看焦点）。
-        revealBlock(OptionsIndex, label, allowScroll = entering)
+        if (entering && navigationJob?.isActive != true) returnToTop(from)
+        else if (!entering) revealBlock(OptionsIndex, label, allowScroll = false)
     }
 
     /**
      * 内容区各区块（剧集列表 / 季列表 / 演员 / 相关影片）的焦点记账。
      *
      * [block] 是区块身份，[index] 是它在 [LazyColumn] 里的固定下标 —— 只有**从别的区块纵向进来**
-     * 才贴合一次（区块内部上下换行交给系统规范的最小位移）。焦点上下相邻关系由 item 的视觉次序
-     * 决定，所以"按上跳过一整屏"这类跳块不会从这里产生。
+     * 才贴合一次。focusGroup 汇总整行焦点，方向导航按区块顺序查找目标。
      */
     fun contentBlockModifier(block: Int, index: Int, label: String): Modifier =
         Modifier.onFocusChanged { focus ->
             if (!focus.hasFocus) return@onFocusChanged
             val entering = focusedBlock != block
             focusedBlock = block
-            revealBlock(index, label, allowScroll = entering)
+            if (pendingBlock == index) pendingBlock = null
+            // moveToBlock() already owns the scroll while a directional transition is in flight.
+            // Do not start a second bring-into-view animation from the focus callback itself.
+            if (navigationJob?.isActive != true) {
+                revealBlock(index, label, allowScroll = entering)
+            }
+        }.focusGroup()
+
+    fun blockForIndex(index: Int): Int = when (index) {
+        ActionsIndex -> BlockActions
+        OptionsIndex -> BlockOptions
+        EpisodesIndex -> BlockEpisodes
+        SeasonsIndex -> BlockSeasons
+        PeopleIndex -> BlockPeople
+        SimilarIndex -> BlockSimilar
+        else -> NoBlock
+    }
+
+    // 先启动滚动让目标参与布局，同时尽早请求焦点。离屏 LazyColumn item 没有可用的焦点节点，
+    // 但目标一进入组合就应立即接收焦点，不能等整段滚动动画结束。
+    fun moveToBlock(index: Int) {
+        if (navigationJob?.isActive == true) {
+            if (pendingBlock != index) queuedBlock = index
+            return
         }
+        revealJob?.cancel()
+        pendingBlock = index
+        queuedBlock = null
+        navigationJob = scope.launch {
+            val requester = when (index) {
+                ActionsIndex -> playFocus
+                else -> firstContentFocus[index]
+            }
+
+            if (index == PeopleIndex) peopleRowState.scrollToItem(0)
+            if (index == SimilarIndex) similarRowState.scrollToItem(0)
+
+            // 滚动和聚焦并行进行。旧逻辑等待 LazyColumn 动画完整结束，再额外等两帧才
+            // requestFocus，导致按键后焦点框明显晚于按键。滚动仍保留原有平滑动画，
+            // 目标节点一进入组合就立即接收焦点。
+            val scrollJob = launch {
+                // 播放和片源都回到详情页最顶端。其它区块只做最小必要位移。
+                if (index == ActionsIndex || index == OptionsIndex) {
+                    if (animated) listState.animateScrollToItem(HeadIndex) else listState.scrollToItem(HeadIndex)
+                } else {
+                    val targetInfo = listState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }
+                    if (targetInfo == null) {
+                        if (animated) listState.animateScrollToItem(index) else listState.scrollToItem(index)
+                    } else {
+                        val info = listState.layoutInfo
+                        val delta = verticalRevealDelta(
+                            targetInfo.offset.toFloat(),
+                            targetInfo.size.toFloat(),
+                            info.viewportStartOffset.toFloat(),
+                            info.viewportEndOffset.toFloat(),
+                        )
+                        if (delta != 0f) wbSpringScrollBy(listState, delta, animated)
+                    }
+                }
+            }
+            var focused = false
+            for (attempt in 0 until DetailFocusRetryFrames) {
+                if (runCatching { requester.requestFocus() }.getOrDefault(false)) {
+                    focused = true
+                    break
+                }
+                withFrameNanos { }
+            }
+            // 保证本次导航的滚动协程在清理 pending 状态前结束，避免下一次方向键与旧
+            // 的动画相互覆盖。焦点本身已经在上面的重试中尽早落地。
+            scrollJob.join()
+            if (focused) focusedBlock = blockForIndex(index)
+            Log.d(DetailLogTag, "区块导航：target=" + index + " focused=" + focused)
+
+            pendingBlock = null
+        }.also { job ->
+            job.invokeOnCompletion {
+                if (navigationJob === job) {
+                    navigationJob = null
+                    val next = queuedBlock
+                    queuedBlock = null
+                    if (next != null && next != index) {
+                        scope.launch { moveToBlock(next) }
+                    }
+                }
+            }
+        }
+    }
+
+    val focusableBlocks = listOfNotNull(
+        ActionsIndex,
+        OptionsIndex,
+        EpisodesIndex.takeIf { state.isSeries && !state.episodesLoading && (state.episodes.isNotEmpty() || state.episodesError != null) },
+        SeasonsIndex.takeIf { state.isSeries && state.seasons.isNotEmpty() },
+        PeopleIndex.takeIf { item.people.any { !it.name.isNullOrBlank() } },
+        SimilarIndex.takeIf { state.similar.isNotEmpty() },
+    )
 
     LazyColumn(
         state = listState,
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier.fillMaxSize().onPreviewKeyEvent { event ->
+            // 片源抽屉有自己的 preview handler，列内上下移动和跨区块出口必须由抽屉处理。
+            // 其它区块在 preview 阶段抢先接管上下键，避免 Compose 默认二维搜索先跳到返回按钮。
+            if (focusedBlock == BlockOptions) return@onPreviewKeyEvent false
+            val direction = when (event.key) {
+                Key.DirectionUp -> -1
+                Key.DirectionDown -> 1
+                else -> return@onPreviewKeyEvent false
+            }
+            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            val current = when (focusedBlock) {
+                BlockActions -> ActionsIndex
+                BlockOptions -> OptionsIndex
+                BlockEpisodes -> EpisodesIndex
+                BlockSeasons -> SeasonsIndex
+                BlockPeople -> PeopleIndex
+                BlockSimilar -> SimilarIndex
+                else -> return@onPreviewKeyEvent false
+            }
+            // When an animation is active, calculate the next target from the queued destination.
+            // This makes rapid up/down presses cancel out naturally instead of being interpreted
+            // against the block that is still animating on screen.
+            val navigationCurrent = queuedBlock ?: pendingBlock ?: current
+            val target = detailAdjacentBlock(focusableBlocks, navigationCurrent, direction)
+                ?: return@onPreviewKeyEvent if (direction < 0 && current == ActionsIndex) {
+                    // Keep the vertical edge inside the detail page. Compose's default
+                    // two-dimensional search otherwise sees the fixed back button above the
+                    // LazyColumn and moves focus there when Up is pressed at the action row.
+                    // The playback button is the explicit top anchor for the whole page.
+                    runCatching { playFocus.requestFocus() }
+                    true
+                } else {
+                    true
+                }
+            moveToBlock(target)
+            true
+        },
         contentPadding = PaddingValues(top = 12.dp, bottom = WbDimens.ScreenPadV),
     ) {
         item(key = "head") {
@@ -710,7 +863,8 @@ private fun DetailBody(
         // 文案 maxLines = 1）。换行会让"横向换按钮"变成"纵向换行"，那才是焦点移动改变纵向位置。
         item(key = "actions") {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = WbDimens.ScreenPadH),
+                Modifier.fillMaxWidth().padding(horizontal = WbDimens.ScreenPadH)
+                    .then(contentBlockModifier(BlockActions, ActionsIndex, "动作行")),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -781,11 +935,17 @@ private fun DetailBody(
                 // 长按不再有额外动作（C2：本季偏好由"这一季第一次播放"决定，见 SeasonSourceMemory）；
                 // 普通选中写会话覆盖，只有"这一集还没看过"时才顺手写成本季记忆（PlaybackOptionsState.pick）。
                 onColumnFocus = { label -> onOptionsFocus(label) },
-                onColumnReveal = { label -> revealBlock(OptionsIndex, label, allowScroll = true) },
+                onColumnReveal = { label ->
+                    if (navigationJob?.isActive != true) revealBlock(OptionsIndex, label, allowScroll = true)
+                },
                 // 未展开时按方向键上来的显式落点就是这颗播放按钮。
+                firstFocusRequester = firstContentFocus[OptionsIndex],
                 playFocus = playFocus,
+                onExitUp = { moveToBlock(ActionsIndex) },
+                onExitDown = { detailAdjacentBlock(focusableBlocks, OptionsIndex, 1)?.let(::moveToBlock) },
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(contentBlockModifier(BlockOptions, OptionsIndex, "三列抽屉"))
                     .padding(horizontal = WbDimens.ScreenPadH)
                     .padding(top = 12.dp),
             )
@@ -809,6 +969,7 @@ private fun DetailBody(
                         onEpisodeFocus = onEpisodeFocus,
                         // 按 OK 不再直接开播：第一次选中、同一集第二次才播（判定在 episodePressOnOk）。
                         onEpisodePress = onEpisodePress,
+                        firstFocusRequester = firstContentFocus[EpisodesIndex],
                     )
                 }
             }
@@ -823,7 +984,7 @@ private fun DetailBody(
                 if (state.isSeries && state.seasons.isNotEmpty()) {
                     // 与剧集列表之间 12dp：和改动前"季海报 → 剧集"那一处是同一个间距。
                     Spacer(Modifier.height(12.dp))
-                    SeasonSection(state)
+                    SeasonSection(state, firstFocusRequester = firstContentFocus[SeasonsIndex])
                 }
             }
         }
@@ -836,7 +997,12 @@ private fun DetailBody(
             ) {
                 if (item.people.isNotEmpty()) {
                     Spacer(Modifier.height(20.dp))
-                    PeopleRow(item.people, onOpenPerson = onOpenPerson)
+                    PeopleRow(
+                        people = item.people,
+                        onOpenPerson = onOpenPerson,
+                        rowState = peopleRowState,
+                        firstFocusRequester = firstContentFocus[PeopleIndex],
+                    )
                 }
             }
         }
@@ -849,7 +1015,12 @@ private fun DetailBody(
             ) {
                 if (state.similar.isNotEmpty()) {
                     Spacer(Modifier.height(20.dp))
-                    SimilarRow(items = state.similar, onOpenDetail = onOpenDetail)
+                    SimilarRow(
+                        items = state.similar,
+                        onOpenDetail = onOpenDetail,
+                        listState = similarRowState,
+                        firstFocusRequester = firstContentFocus[SimilarIndex],
+                    )
                 }
             }
         }
